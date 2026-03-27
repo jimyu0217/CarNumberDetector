@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# 資料集（由 01_download_dataset.py 下載）
+datasets/
+
+# 模型權重（訓練產出 & 預訓練）
+models/
+*.pt
+
+# 推論結果
+results/
+
+# 本地設定（含加密 API Key）
+settings.json
+
+# 本地端產物
+uml/
+report/
+
+# IDE / 工具
+.claude/
+.vscode/
+.idea/
+*.swp
+*.swo
