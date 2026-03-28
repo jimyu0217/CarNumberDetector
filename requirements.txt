@@ -7,3 +7,4 @@ matplotlib>=3.10.0
 PySide6>=6.10.0
 tinydb>=4.8.0
 cryptography>=44.0.0
+pyyaml>=6.0

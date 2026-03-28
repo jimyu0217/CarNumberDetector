@@ -7,8 +7,12 @@
 """
 
 import sys
+import random
+import shutil
 import argparse
 from pathlib import Path
+
+import yaml
 from ultralytics import YOLO
 
 
@@ -62,6 +66,9 @@ def build_config():
     parser.add_argument("--patience", type=int, help="Early stopping patience")
     parser.add_argument("--lr0", type=float, help="初始學習率")
     parser.add_argument("--base-model", type=str, help="基礎模型 (yolov8n.pt / yolov8s.pt)")
+    parser.add_argument("--stage", type=str, default="all",
+                        choices=["all", "plate", "char"],
+                        help="訓練階段: all=依序兩個模型, plate=僅車牌偵測, char=僅字元辨識")
     args = parser.parse_args()
 
     config = dict(CONFIG)
@@ -89,17 +96,70 @@ def build_config():
     if args.base_model is not None:
         config["base_model"] = args.base_model
 
+    config["stage"] = args.stage
     return config
+
+
+def ensure_val_split(data_yaml: Path, val_ratio: float = 0.2):
+    """若驗證集不存在或為空，自動從訓練集拆分一部分作為驗證集"""
+    with open(data_yaml, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
+    train_rel = data.get("train")
+    val_rel = data.get("val")
+    if not train_rel or not val_rel:
+        return
+
+    # Roboflow 的 data.yaml 路徑格式為 "../train/images"，
+    # 實際目錄結構是 data.yaml 同層的 train/images，
+    # 因此去掉開頭的 "../" 再相對於 yaml 所在目錄解析
+    yaml_dir = data_yaml.parent
+    train_images_dir = (yaml_dir / Path(train_rel).relative_to("..")).resolve()
+    val_images_dir = (yaml_dir / Path(val_rel).relative_to("..")).resolve()
+
+    # 驗證集已存在且有圖片 → 不做任何事
+    if val_images_dir.exists() and any(val_images_dir.iterdir()):
+        return
+
+    # 列出訓練集所有圖片
+    img_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    all_images = sorted(
+        p for p in train_images_dir.iterdir()
+        if p.suffix.lower() in img_extensions
+    )
+    if not all_images:
+        return
+
+    # 固定 seed 確保可重複
+    random.seed(42)
+    random.shuffle(all_images)
+    split_idx = int(len(all_images) * val_ratio)
+    val_images = all_images[:split_idx]
+
+    # 建立 valid 目錄
+    val_images_dir.mkdir(parents=True, exist_ok=True)
+    train_labels_dir = train_images_dir.parent / "labels"
+    val_labels_dir = val_images_dir.parent / "labels"
+    val_labels_dir.mkdir(parents=True, exist_ok=True)
+
+    # 移動檔案
+    for img_path in val_images:
+        shutil.move(str(img_path), str(val_images_dir / img_path.name))
+        label_path = train_labels_dir / (img_path.stem + ".txt")
+        if label_path.exists():
+            shutil.move(str(label_path), str(val_labels_dir / label_path.name))
+
+    print(f"[INFO] 已自動從訓練集拆分 {len(val_images)} 張圖片作為驗證集")
 
 
 def check_dataset(data_yaml: Path, name: str) -> bool:
     """檢查資料集是否存在"""
     if not data_yaml.exists():
-        print(f"\n❌ 找不到{name}資料集: {data_yaml}")
+        print(f"\n[ERROR] 找不到{name}資料集: {data_yaml}")
         print(f"   請先執行: python 01_download_dataset.py")
         return False
 
-    print(f"✅ 找到{name}資料集: {data_yaml}")
+    print(f"[OK] 找到{name}資料集: {data_yaml}")
     return True
 
 
@@ -120,7 +180,7 @@ def train_model(data_yaml: Path, project_dir: Path, model_name: str, config: dic
     # 檢查是否有之前中斷的訓練可以繼續
     last_pt = project_dir / "weights" / "last.pt"
     if last_pt.exists():
-        print(f"🔄 偵測到之前的訓練進度: {last_pt}")
+        print(f"[RESUME] 偵測到之前的訓練進度: {last_pt}")
         print(f"   將從中斷點繼續訓練...\n")
         model = YOLO(str(last_pt))
         results = model.train(resume=True)
@@ -157,10 +217,10 @@ def train_model(data_yaml: Path, project_dir: Path, model_name: str, config: dic
     # 顯示訓練結果
     best_pt = project_dir / "weights" / "best.pt"
     if best_pt.exists():
-        print(f"\n✅ 訓練完成！最佳模型: {best_pt}")
+        print(f"\n[OK] 訓練完成! 最佳模型: {best_pt}")
         print(f"   訓練結果圖表: {project_dir / 'results.png'}")
     else:
-        print(f"\n⚠️  訓練可能未正常完成，請檢查 {project_dir} 目錄")
+        print(f"\n[WARN] 訓練可能未正常完成，請檢查 {project_dir} 目錄")
 
     return results
 
@@ -181,40 +241,60 @@ def main():
     has_char = check_dataset(char_yaml, "字元辨識")
 
     if not has_plate and not has_char:
-        print("\n❌ 沒有找到任何資料集，請先執行 01_download_dataset.py")
+        print("\n[ERROR] 沒有找到任何資料集，請先執行 01_download_dataset.py")
         sys.exit(1)
 
-    # ===== 訓練車牌偵測模型 =====
+    # ===== 確保驗證集存在 =====
     if has_plate:
-        print("\n" + "🚗" * 30)
-        print("  第一階段：訓練車牌偵測模型")
-        print("🚗" * 30)
-        train_model(
-            data_yaml=plate_yaml,
-            project_dir=model_dir / "plate_detector",
-            model_name="台灣車牌偵測器",
-            config=config,
-        )
-    else:
-        print("\n⏭️  跳過車牌偵測模型訓練（資料集不存在）")
+        ensure_val_split(plate_yaml)
+    if has_char:
+        ensure_val_split(char_yaml)
+
+    stage = config.get("stage", "all")
+
+    # ===== 訓練車牌偵測模型 =====
+    plate_ok = True
+    if stage in ("all", "plate"):
+        if has_plate:
+            print("\n" + "=" * 60)
+            print("  第一階段：訓練車牌偵測模型")
+            print("=" * 60)
+            try:
+                train_model(
+                    data_yaml=plate_yaml,
+                    project_dir=model_dir / "plate_detector",
+                    model_name="台灣車牌偵測器",
+                    config=config,
+                )
+            except Exception as e:
+                print(f"\n[ERROR] 車牌偵測模型訓練失敗: {e}")
+                plate_ok = False
+        else:
+            print("\n[SKIP] 跳過車牌偵測模型訓練（資料集不存在）")
 
     # ===== 訓練字元辨識模型 =====
-    if has_char:
-        print("\n" + "🔤" * 30)
-        print("  第二階段：訓練字元辨識模型")
-        print("🔤" * 30)
-        train_model(
-            data_yaml=char_yaml,
-            project_dir=model_dir / "char_recognizer",
-            model_name="車牌字元辨識器",
-            config=config,
-        )
-    else:
-        print("\n⏭️  跳過字元辨識模型訓練（資料集不存在）")
+    char_ok = True
+    if stage in ("all", "char"):
+        if has_char:
+            print("\n" + "=" * 60)
+            print("  第二階段：訓練字元辨識模型")
+            print("=" * 60)
+            try:
+                train_model(
+                    data_yaml=char_yaml,
+                    project_dir=model_dir / "char_recognizer",
+                    model_name="車牌字元辨識器",
+                    config=config,
+                )
+            except Exception as e:
+                print(f"\n[ERROR] 字元辨識模型訓練失敗: {e}")
+                char_ok = False
+        else:
+            print("\n[SKIP] 跳過字元辨識模型訓練（資料集不存在）")
 
     # ===== 完成 =====
     print("\n" + "=" * 60)
-    print("  🎉 所有模型訓練完成！")
+    print("  所有模型訓練完成!")
     print("=" * 60)
     print()
     print("模型權重位置：")

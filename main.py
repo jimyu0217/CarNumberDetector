@@ -13,6 +13,7 @@ import os
 import subprocess
 import re
 import importlib
+import importlib.metadata
 from pathlib import Path
 
 from PySide6.QtWidgets import (
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QLineEdit, QTextEdit, QProgressBar, QFileDialog,
     QGroupBox, QFormLayout, QSpinBox, QDoubleSpinBox, QComboBox, QScrollArea,
     QSplitter, QMessageBox, QSizePolicy, QDialog, QDialogButtonBox,
+    QTableWidget, QTableWidgetItem, QHeaderView,
 )
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QPixmap, QImage, QFont
@@ -30,6 +32,39 @@ from tinydb import TinyDB, where
 from cryptography.fernet import Fernet
 
 BASE_DIR = Path(__file__).parent
+
+
+# ============================================================
+#  套件檢查
+# ============================================================
+
+# requirements.txt 套件名稱 → importlib.metadata 套件名稱的對應
+_PACKAGE_NAME_MAP = {
+    "opencv-python": "opencv-python",
+    "pyside6": "PySide6",
+    "pyyaml": "PyYAML",
+}
+
+
+def check_missing_packages():
+    """讀取 requirements.txt，回傳尚未安裝的套件清單（含版本規格）"""
+    req_path = BASE_DIR / "requirements.txt"
+    if not req_path.exists():
+        return []
+
+    missing = []
+    for line in req_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # 取出套件名稱（去掉版本規格）
+        pkg_name = re.split(r"[><=!~]", line)[0].strip()
+        dist_name = _PACKAGE_NAME_MAP.get(pkg_name.lower(), pkg_name)
+        try:
+            importlib.metadata.distribution(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(line)  # 保留版本規格以供 pip install
+    return missing
 DATASETS_DIR = BASE_DIR / "datasets"
 MODELS_DIR = BASE_DIR / "models"
 RESULTS_DIR = BASE_DIR / "results"
@@ -182,6 +217,36 @@ class DownloadWorker(QThread):
             self.finished_signal.emit(False, str(e))
 
 
+class InstallWorker(QThread):
+    """背景執行 pip install 安裝缺少的套件"""
+    log_signal = Signal(str)
+    finished_signal = Signal(bool, list)  # success, missing_packages
+
+    def __init__(self, packages):
+        super().__init__()
+        self.packages = packages
+
+    def run(self):
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "pip", "install"] + self.packages,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            for line in process.stdout:
+                stripped = line.rstrip()
+                if stripped:
+                    self.log_signal.emit(stripped)
+            process.wait()
+            if process.returncode == 0:
+                self.finished_signal.emit(True, [])
+            else:
+                self.finished_signal.emit(False, self.packages)
+        except Exception as e:
+            self.log_signal.emit(str(e))
+            self.finished_signal.emit(False, self.packages)
+
+
 class TrainWorker(QThread):
     """背景執行模型訓練"""
     log_signal = Signal(str)
@@ -189,7 +254,8 @@ class TrainWorker(QThread):
     finished_signal = Signal(bool, str)
 
     def __init__(self, device="cpu", batch=4, epochs=50, imgsz=480,
-                 patience=15, lr0=0.001, base_model="yolov8n.pt"):
+                 patience=15, lr0=0.001, base_model="yolov8n.pt",
+                 stage="all"):
         super().__init__()
         self.device = device
         self.batch = batch
@@ -198,6 +264,7 @@ class TrainWorker(QThread):
         self.patience = patience
         self.lr0 = lr0
         self.base_model = base_model
+        self.stage = stage
         self._stop_requested = False
         self._process = None
 
@@ -218,6 +285,7 @@ class TrainWorker(QThread):
                 "--patience", str(self.patience),
                 "--lr0", str(self.lr0),
                 "--base-model", self.base_model,
+                "--stage", self.stage,
             ]
             process = subprocess.Popen(
                 cmd,
@@ -228,12 +296,14 @@ class TrainWorker(QThread):
             self._process = process
             # 匹配 ultralytics 訓練輸出格式：行首空白 + epoch/total
             epoch_pattern = re.compile(r"^\s+(\d+)/(\d+)\s")
+            ansi_escape = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
             for line in process.stdout:
                 stripped = line.rstrip()
                 if stripped:
                     self.log_signal.emit(stripped)
-                match = epoch_pattern.match(stripped)
+                clean = ansi_escape.sub("", stripped)
+                match = epoch_pattern.match(clean)
                 if match:
                     current = int(match.group(1))
                     total = int(match.group(2))
@@ -247,11 +317,28 @@ class TrainWorker(QThread):
 
             process.wait()
             if process.returncode == 0:
-                self.finished_signal.emit(True, "模型訓練完成！")
+                self.finished_signal.emit(True, "模型訓練完成!")
             else:
                 self.finished_signal.emit(False, f"訓練失敗（exit code {process.returncode}）")
         except Exception as e:
             self.finished_signal.emit(False, str(e))
+
+
+class DeviceDetectWorker(QThread):
+    """背景偵測 CUDA GPU 裝置（避免啟動時同步載入 torch）"""
+    result_signal = Signal(list)  # [(display_name, device_value), ...]
+
+    def run(self):
+        gpus = []
+        try:
+            import torch
+            if torch.cuda.is_available():
+                for i in range(torch.cuda.device_count()):
+                    name = torch.cuda.get_device_name(i)
+                    gpus.append((f"GPU {i}: {name}", str(i)))
+        except ImportError:
+            pass
+        self.result_signal.emit(gpus)
 
 
 class PredictWorker(QThread):
@@ -277,6 +364,34 @@ class PredictWorker(QThread):
 
         except Exception as e:
             self.error_signal.emit(str(e))
+
+
+class BatchPredictWorker(QThread):
+    """背景批次執行車牌辨識"""
+    item_signal = Signal(str, object, list)   # (檔名, 原始圖片ndarray, results)
+    progress_signal = Signal(int, int)        # (current, total)
+    finished_signal = Signal(int)             # total count
+
+    def __init__(self, recognizer, image_paths):
+        super().__init__()
+        self.recognizer = recognizer
+        self.image_paths = image_paths
+
+    def run(self):
+        total = len(self.image_paths)
+        for i, path in enumerate(self.image_paths, 1):
+            filename = Path(path).name
+            try:
+                image = cv2.imread(path)
+                if image is None:
+                    self.item_signal.emit(filename, None, [])
+                else:
+                    results = self.recognizer.process_image(image)
+                    self.item_signal.emit(filename, image, results)
+            except Exception:
+                self.item_signal.emit(filename, None, [])
+            self.progress_signal.emit(i, total)
+        self.finished_signal.emit(total)
 
 
 # ============================================================
@@ -349,6 +464,7 @@ class DownloadTab(QWidget):
         layout.addWidget(self.log_text, stretch=1)
 
         self._worker = None
+        self._install_worker = None
         self.check_datasets()
 
     def _update_key_status(self):
@@ -402,6 +518,33 @@ class DownloadTab(QWidget):
         self.download_btn.setText("下載中...")
         self.log_text.clear()
 
+        missing = check_missing_packages()
+        if missing:
+            self.append_log(f"偵測到缺少的套件：{', '.join(missing)}")
+            self.append_log("正在自動安裝...\n")
+            self._install_worker = InstallWorker(missing)
+            self._install_worker.log_signal.connect(self.append_log)
+            self._install_worker.finished_signal.connect(self._on_install_finished)
+            self._install_worker.start()
+            return
+
+        self._start_download_worker()
+
+    def _on_install_finished(self, success, packages):
+        if success:
+            self.append_log("\n套件安裝完成，開始下載資料集...\n")
+            self._start_download_worker()
+        else:
+            self.append_log(f"\n套件安裝失敗：{', '.join(packages)}")
+            self.download_btn.setEnabled(True)
+            self.download_btn.setText("下載資料集")
+            QMessageBox.warning(
+                self, "錯誤",
+                "套件安裝失敗，請手動執行：\npip install -r requirements.txt",
+            )
+
+    def _start_download_worker(self):
+        api_key = settings.get_secret("roboflow_api_key")
         self._worker = DownloadWorker(api_key)
         self._worker.log_signal.connect(self.append_log)
         self._worker.finished_signal.connect(self.on_download_finished)
@@ -435,16 +578,16 @@ class TrainTab(QWidget):
 
         self.model_combo = QComboBox()
         self._model_options = [
-            ("yolov8n.pt", "YOLOv8 Nano — 最快，適合 CPU"),
-            ("yolov8s.pt", "YOLOv8 Small — 速度與精度平衡"),
-            ("yolov8m.pt", "YOLOv8 Medium — 較準，需 GPU"),
-            ("yolov8l.pt", "YOLOv8 Large — 高精度，需 GPU"),
-            ("yolov8x.pt", "YOLOv8 XLarge — 最準，需強力 GPU"),
-            ("yolo11n.pt", "YOLO11 Nano — 新架構，最快"),
-            ("yolo11s.pt", "YOLO11 Small — 新架構，均衡"),
-            ("yolo11m.pt", "YOLO11 Medium — 新架構，較準"),
-            ("yolo11l.pt", "YOLO11 Large — 新架構，高精度"),
-            ("yolo11x.pt", "YOLO11 XLarge — 新架構，最準"),
+            ("yolov8n.pt", "YOLOv8 Nano -- 最快，適合 CPU"),
+            ("yolov8s.pt", "YOLOv8 Small -- 速度與精度平衡"),
+            ("yolov8m.pt", "YOLOv8 Medium -- 較準，需 GPU"),
+            ("yolov8l.pt", "YOLOv8 Large -- 高精度，需 GPU"),
+            ("yolov8x.pt", "YOLOv8 XLarge -- 最準，需強力 GPU"),
+            ("yolo11n.pt", "YOLO11 Nano -- 新架構，最快"),
+            ("yolo11s.pt", "YOLO11 Small -- 新架構，均衡"),
+            ("yolo11m.pt", "YOLO11 Medium -- 新架構，較準"),
+            ("yolo11l.pt", "YOLO11 Large -- 新架構，高精度"),
+            ("yolo11x.pt", "YOLO11 XLarge -- 新架構，最準"),
         ]
         self.model_combo.addItems([f"{m} ({d})" for m, d in self._model_options])
         self.model_combo.setCurrentIndex(settings.get("train_model_index", 0))
@@ -483,6 +626,14 @@ class TrainTab(QWidget):
         self._detect_devices()
         param_layout.addRow("訓練裝置:", self.device_combo)
 
+        # 訓練目標選擇
+        self.target_combo = QComboBox()
+        self.target_combo.addItems(["車牌偵測 + 字元辨識", "車牌偵測", "字元辨識"])
+        saved_target = settings.get("train_target", "all")
+        target_index = {"all": 0, "plate": 1, "char": 2}.get(saved_target, 0)
+        self.target_combo.setCurrentIndex(target_index)
+        param_layout.addRow("訓練目標:", self.target_combo)
+
         layout.addWidget(param_group)
 
         # 模型狀態
@@ -494,15 +645,39 @@ class TrainTab(QWidget):
         model_layout.addRow("字元辨識模型:", self.char_model_status)
         layout.addWidget(model_group)
 
-        # 進度
-        progress_layout = QHBoxLayout()
-        self.progress_label = QLabel("就緒")
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        progress_layout.addWidget(self.progress_label)
-        progress_layout.addWidget(self.progress_bar, stretch=1)
-        layout.addLayout(progress_layout)
+        # 雙進度條
+        progress_group = QGroupBox("訓練進度")
+        progress_grid = QVBoxLayout(progress_group)
+
+        # 車牌偵測進度條
+        plate_progress_row = QHBoxLayout()
+        self.plate_progress_label = QLabel("車牌偵測:")
+        self.plate_progress_label.setMinimumWidth(80)
+        self.plate_progress_bar = QProgressBar()
+        self.plate_progress_bar.setRange(0, 100)
+        self.plate_progress_bar.setValue(0)
+        self.plate_progress_status = QLabel("就緒")
+        self.plate_progress_status.setMinimumWidth(100)
+        plate_progress_row.addWidget(self.plate_progress_label)
+        plate_progress_row.addWidget(self.plate_progress_bar, stretch=1)
+        plate_progress_row.addWidget(self.plate_progress_status)
+        progress_grid.addLayout(plate_progress_row)
+
+        # 字元辨識進度條
+        char_progress_row = QHBoxLayout()
+        self.char_progress_label = QLabel("字元辨識:")
+        self.char_progress_label.setMinimumWidth(80)
+        self.char_progress_bar = QProgressBar()
+        self.char_progress_bar.setRange(0, 100)
+        self.char_progress_bar.setValue(0)
+        self.char_progress_status = QLabel("就緒")
+        self.char_progress_status.setMinimumWidth(100)
+        char_progress_row.addWidget(self.char_progress_label)
+        char_progress_row.addWidget(self.char_progress_bar, stretch=1)
+        char_progress_row.addWidget(self.char_progress_status)
+        progress_grid.addLayout(char_progress_row)
+
+        layout.addWidget(progress_group)
 
         # 按鈕列
         btn_layout = QHBoxLayout()
@@ -541,12 +716,16 @@ class TrainTab(QWidget):
         splitter.setSizes([300, 200])
         layout.addWidget(splitter, stretch=1)
 
+        # Worker 狀態管理
         self._worker = None
         self._is_training = False
+        self._train_stage = "all"
+        self._seq_current_stage = "plate"
+        self._pending_stages = []
         self.check_models()
 
     def _detect_devices(self):
-        """偵測可用的訓練裝置（CPU / CUDA GPU）"""
+        """背景偵測可用的訓練裝置（CPU / CUDA GPU）"""
         self.device_combo.clear()
         self._device_values = []
 
@@ -554,16 +733,16 @@ class TrainTab(QWidget):
         self.device_combo.addItem("CPU")
         self._device_values.append("cpu")
 
-        # 偵測 NVIDIA GPU
-        try:
-            import torch
-            if torch.cuda.is_available():
-                for i in range(torch.cuda.device_count()):
-                    name = torch.cuda.get_device_name(i)
-                    self.device_combo.addItem(f"GPU {i}: {name}")
-                    self._device_values.append(str(i))
-        except ImportError:
-            pass
+        # 背景偵測 GPU
+        self._device_worker = DeviceDetectWorker()
+        self._device_worker.result_signal.connect(self._on_devices_detected)
+        self._device_worker.start()
+
+    def _on_devices_detected(self, gpus):
+        """背景偵測完成後更新 GPU 選項"""
+        for display_name, device_value in gpus:
+            self.device_combo.addItem(display_name)
+            self._device_values.append(device_value)
 
         # 還原上次選擇
         saved = settings.get("train_device", "cpu")
@@ -585,6 +764,7 @@ class TrainTab(QWidget):
         settings.set("train_patience", self.patience_spin.value())
         settings.set("train_lr", self.lr_spin.value())
         settings.set("train_device", self._get_selected_device())
+        settings.set("train_target", ["all", "plate", "char"][self.target_combo.currentIndex()])
 
     def check_models(self):
         if PLATE_MODEL_PATH.exists():
@@ -607,6 +787,20 @@ class TrainTab(QWidget):
         else:
             self.start_training()
 
+    def _get_common_worker_params(self):
+        """取得所有 worker 共用的訓練參數"""
+        idx = self.model_combo.currentIndex()
+        base_model = self._model_options[idx][0] if 0 <= idx < len(self._model_options) else "yolov8n.pt"
+        return {
+            "device": self._get_selected_device(),
+            "batch": self.batch_spin.value(),
+            "epochs": self.epochs_spin.value(),
+            "imgsz": self.imgsz_spin.value(),
+            "patience": self.patience_spin.value(),
+            "lr0": self.lr_spin.value(),
+            "base_model": base_model,
+        }
+
     def start_training(self):
         plate_yaml = DATASETS_DIR / "plate_detection" / "data.yaml"
         char_yaml = DATASETS_DIR / "char_recognition" / "data.yaml"
@@ -614,59 +808,126 @@ class TrainTab(QWidget):
             QMessageBox.warning(self, "錯誤", "找不到資料集，請先到「資料集下載」頁面下載")
             return
 
+        self._train_stage = ["all", "plate", "char"][self.target_combo.currentIndex()]
+
         self._is_training = True
         self.train_btn.setText("停止訓練")
         self.train_btn.setStyleSheet("background-color: #cc3333; color: white;")
-        self.progress_bar.setValue(0)
-        self.progress_label.setText("訓練中...")
         self.log_text.clear()
 
-        # 取得 UI 參數
-        idx = self.model_combo.currentIndex()
-        base_model = self._model_options[idx][0] if 0 <= idx < len(self._model_options) else "yolov8n.pt"
+        # 重置進度條
+        self.plate_progress_bar.setValue(0)
+        self.plate_progress_bar.setStyleSheet("")
+        self.plate_progress_status.setText("就緒")
+        self.char_progress_bar.setValue(0)
+        self.char_progress_bar.setStyleSheet("")
+        self.char_progress_status.setText("就緒")
 
-        self._worker = TrainWorker(
-            device=self._get_selected_device(),
-            batch=self.batch_spin.value(),
-            epochs=self.epochs_spin.value(),
-            imgsz=self.imgsz_spin.value(),
-            patience=self.patience_spin.value(),
-            lr0=self.lr_spin.value(),
-            base_model=base_model,
-        )
-        self._worker.log_signal.connect(self.append_log)
-        self._worker.epoch_signal.connect(self.on_epoch_update)
-        self._worker.finished_signal.connect(self.on_train_finished)
+        # 建立待訓練階段佇列（每個階段各自啟動獨立 subprocess）
+        if self._train_stage == "all":
+            self._pending_stages = ["plate", "char"]
+        elif self._train_stage == "plate":
+            self._pending_stages = ["plate"]
+        else:
+            self._pending_stages = ["char"]
+
+        # 根據訓練目標設定進度條初始狀態
+        if self._train_stage in ("all", "plate"):
+            self.plate_progress_status.setText("等待中")
+        else:
+            self.plate_progress_status.setText("—")
+        if self._train_stage in ("all", "char"):
+            self.char_progress_status.setText("等待中")
+        else:
+            self.char_progress_status.setText("—")
+
+        self._run_next_stage()
+
+    def _run_next_stage(self):
+        """從 _pending_stages 取出下一個階段並啟動 worker"""
+        stage = self._pending_stages.pop(0)
+        self._seq_current_stage = stage
+
+        # 更新對應進度條狀態
+        if stage == "plate":
+            self.plate_progress_status.setText("訓練中...")
+        else:
+            self.char_progress_status.setText("訓練中...")
+
+        params = self._get_common_worker_params()
+        self._worker = TrainWorker(**params, stage=stage)
+        self._worker.log_signal.connect(self._on_seq_log)
+        self._worker.epoch_signal.connect(self._on_seq_epoch)
+        self._worker.finished_signal.connect(self._on_seq_finished)
         self._worker.start()
 
     def stop_training(self):
+        self._pending_stages.clear()
         if self._worker:
             self._worker.request_stop()
 
-    def append_log(self, text):
+    # --- Log 處理 ---
+
+    def _clean_ansi(self, text):
         clean = re.sub(r'\x1b\[[0-9;]*m', '', text)
         clean = re.sub(r'\x1b\[K', '', clean)
+        return clean
+
+    def _on_seq_log(self, text):
+        clean = self._clean_ansi(text)
         if clean.strip():
             self.log_text.append(clean)
 
-    def on_epoch_update(self, current, total):
-        pct = int(current / total * 100)
-        self.progress_bar.setValue(pct)
-        self.progress_label.setText(f"Epoch {current}/{total}")
+    # --- Epoch 更新 ---
 
-    def on_train_finished(self, success, message):
+    def _on_seq_epoch(self, current, total):
+        pct = int(current / total * 100)
+        if self._seq_current_stage == "plate":
+            self.plate_progress_bar.setValue(pct)
+            self.plate_progress_status.setText(f"Epoch {current}/{total}")
+        else:
+            self.char_progress_bar.setValue(pct)
+            self.char_progress_status.setText(f"Epoch {current}/{total}")
+
+    # --- 完成處理 ---
+
+    def _on_seq_finished(self, success, message):
+        # 標記當前階段的進度條結果
+        if success:
+            if self._seq_current_stage == "plate":
+                self.plate_progress_bar.setValue(100)
+                self.plate_progress_status.setText("完成")
+            else:
+                self.char_progress_bar.setValue(100)
+                self.char_progress_status.setText("完成")
+        else:
+            if self._seq_current_stage == "plate":
+                self.plate_progress_status.setText("失敗")
+                self.plate_progress_bar.setStyleSheet(
+                    "QProgressBar::chunk { background-color: #cc3333; }"
+                )
+            else:
+                self.char_progress_status.setText("失敗")
+                self.char_progress_bar.setStyleSheet(
+                    "QProgressBar::chunk { background-color: #cc3333; }"
+                )
+
+        # 還有下一階段要跑 → 繼續（即使當前階段失敗也繼續）
+        if self._pending_stages:
+            self.log_text.append(f"\n--- {self._seq_current_stage} 階段結束，啟動下一階段 ---\n")
+            self._run_next_stage()
+            return
+
+        # 全部階段完成
         self._is_training = False
         self.train_btn.setText("開始訓練")
         self.train_btn.setStyleSheet("")
         self.check_models()
 
         if success:
-            self.progress_bar.setValue(100)
-            self.progress_label.setText("完成")
             QMessageBox.information(self, "完成", message)
             self.show_chart()
         else:
-            self.progress_label.setText("失敗")
             QMessageBox.warning(self, "訓練結束", message)
 
     def show_chart(self):
@@ -707,6 +968,86 @@ class PredictTab(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
 
+        # 模型選擇 GroupBox（兩個子頁籤共用）
+        model_group = QGroupBox("模型選擇")
+        model_form = QFormLayout(model_group)
+
+        plate_model_row = QHBoxLayout()
+        self.plate_model_input = QLineEdit()
+        self.plate_model_input.setReadOnly(True)
+        self.plate_model_input.setPlaceholderText("請選擇車牌偵測模型 (.pt)")
+        plate_model_row.addWidget(self.plate_model_input, stretch=1)
+        plate_browse_btn = QPushButton("瀏覽...")
+        plate_browse_btn.clicked.connect(self._select_plate_model)
+        plate_model_row.addWidget(plate_browse_btn)
+        model_form.addRow("車牌偵測模型:", plate_model_row)
+
+        char_model_row = QHBoxLayout()
+        self.char_model_input = QLineEdit()
+        self.char_model_input.setReadOnly(True)
+        self.char_model_input.setPlaceholderText("請選擇字元辨識模型 (.pt)")
+        char_model_row.addWidget(self.char_model_input, stretch=1)
+        char_browse_btn = QPushButton("瀏覽...")
+        char_browse_btn.clicked.connect(self._select_char_model)
+        char_model_row.addWidget(char_browse_btn)
+        model_form.addRow("字元辨識模型:", char_model_row)
+
+        conf_row = QHBoxLayout()
+        self.conf_spin = QDoubleSpinBox()
+        self.conf_spin.setRange(0.1, 0.9)
+        self.conf_spin.setSingleStep(0.05)
+        self.conf_spin.setValue(settings.get("predict_conf", 0.4))
+        conf_row.addWidget(self.conf_spin)
+        conf_row.addStretch(1)
+        model_form.addRow("信心度:", conf_row)
+
+        layout.addWidget(model_group)
+
+        # 子頁籤：單張辨識 / 批次辨識
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.addTab(self._build_single_tab(), "單張辨識")
+        self.sub_tabs.addTab(self._build_batch_tab(), "批次辨識")
+        layout.addWidget(self.sub_tabs, stretch=1)
+
+        self._image_path = settings.get("last_image_path")
+        self._worker = None
+        self._batch_worker = None
+        self._recognizer = None
+
+        # 還原模型路徑：優先從 settings，fallback 到預設路徑
+        saved_plate = settings.get("predict_plate_model", "")
+        if saved_plate and Path(saved_plate).exists():
+            self.plate_model_input.setText(saved_plate)
+        elif PLATE_MODEL_PATH.exists():
+            self.plate_model_input.setText(str(PLATE_MODEL_PATH))
+
+        saved_char = settings.get("predict_char_model", "")
+        if saved_char and Path(saved_char).exists():
+            self.char_model_input.setText(saved_char)
+        elif CHAR_MODEL_PATH.exists():
+            self.char_model_input.setText(str(CHAR_MODEL_PATH))
+
+        # 還原上次選擇的圖片
+        if self._image_path and Path(self._image_path).exists():
+            self.file_label.setText(Path(self._image_path).name)
+            self.file_label.setStyleSheet("color: black;")
+            self.predict_btn.setEnabled(True)
+            pixmap = QPixmap(self._image_path)
+            if not pixmap.isNull():
+                self.image_label.setPixmap(pixmap.scaled(
+                    780, 500,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                ))
+
+        # 還原上次的子頁籤
+        self.sub_tabs.setCurrentIndex(settings.get("predict_tab_index", 0))
+
+    def _build_single_tab(self):
+        """建立「單張辨識」子頁籤"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+
         # 控制列
         ctrl_layout = QHBoxLayout()
 
@@ -720,13 +1061,6 @@ class PredictTab(QWidget):
         self.predict_btn.setEnabled(False)
         self.predict_btn.clicked.connect(self.start_predict)
         ctrl_layout.addWidget(self.predict_btn)
-
-        ctrl_layout.addWidget(QLabel("信心度:"))
-        self.conf_spin = QDoubleSpinBox()
-        self.conf_spin.setRange(0.1, 0.9)
-        self.conf_spin.setSingleStep(0.05)
-        self.conf_spin.setValue(settings.get("predict_conf", 0.4))
-        ctrl_layout.addWidget(self.conf_spin)
 
         self.file_label = QLabel("未選擇圖片")
         self.file_label.setStyleSheet("color: gray;")
@@ -749,32 +1083,54 @@ class PredictTab(QWidget):
         image_scroll.setWidgetResizable(True)
         layout.addWidget(image_scroll, stretch=1)
 
-        # 結果顯示
-        result_group = QGroupBox("辨識結果")
-        result_layout = QVBoxLayout(result_group)
+        # 辨識結果
         self.result_text = QTextEdit()
         self.result_text.setReadOnly(True)
         self.result_text.setFont(QFont("Consolas", 11))
         self.result_text.setMaximumHeight(150)
-        result_layout.addWidget(self.result_text)
-        layout.addWidget(result_group)
+        layout.addWidget(self.result_text)
 
-        self._image_path = settings.get("last_image_path")
-        self._worker = None
-        self._recognizer = None
+        return widget
 
-        # 還原上次選擇的圖片
-        if self._image_path and Path(self._image_path).exists():
-            self.file_label.setText(Path(self._image_path).name)
-            self.file_label.setStyleSheet("color: black;")
-            self.predict_btn.setEnabled(True)
-            pixmap = QPixmap(self._image_path)
-            if not pixmap.isNull():
-                self.image_label.setPixmap(pixmap.scaled(
-                    780, 500,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                ))
+    def _build_batch_tab(self):
+        """建立「批次辨識」子頁籤"""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+
+        # 控制列
+        ctrl_layout = QHBoxLayout()
+
+        self.batch_select_btn = QPushButton("選擇資料夾")
+        self.batch_select_btn.setMinimumHeight(40)
+        self.batch_select_btn.clicked.connect(self.select_batch_images)
+        ctrl_layout.addWidget(self.batch_select_btn)
+        ctrl_layout.addStretch(1)
+
+        layout.addLayout(ctrl_layout)
+
+        # 進度條
+        self.batch_progress = QProgressBar()
+        self.batch_progress.setVisible(False)
+        layout.addWidget(self.batch_progress)
+
+        # 批次結果表格
+        self.batch_table = QTableWidget(0, 5)
+        self.batch_table.setHorizontalHeaderLabels(
+            ["序號", "檔案名稱", "車牌截圖", "車牌號碼", "信心度"]
+        )
+        header = self.batch_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.batch_table.setColumnWidth(0, 50)
+        self.batch_table.setColumnWidth(2, 130)
+        self.batch_table.setColumnWidth(4, 80)
+        self.batch_table.verticalHeader().setVisible(False)
+        layout.addWidget(self.batch_table, stretch=1)
+
+        return widget
 
     def select_image(self):
         last_dir = settings.get("last_image_dir", "")
@@ -801,17 +1157,40 @@ class PredictTab(QWidget):
                 )
                 self.image_label.setPixmap(scaled)
 
+    def _select_plate_model(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "選擇車牌偵測模型", str(MODELS_DIR),
+            "PyTorch Model (*.pt);;All Files (*)",
+        )
+        if path:
+            self.plate_model_input.setText(path)
+            self._recognizer = None
+
+    def _select_char_model(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "選擇字元辨識模型", str(MODELS_DIR),
+            "PyTorch Model (*.pt);;All Files (*)",
+        )
+        if path:
+            self.char_model_input.setText(path)
+            self._recognizer = None
+
     def save_settings(self):
         """將目前 UI 參數存入設定檔（由 MainWindow.closeEvent 呼叫）"""
         settings.set("predict_conf", self.conf_spin.value())
+        settings.set("predict_plate_model", self.plate_model_input.text())
+        settings.set("predict_char_model", self.char_model_input.text())
+        settings.set("predict_tab_index", self.sub_tabs.currentIndex())
 
     def _get_recognizer(self):
         """取得或建立快取的辨識器（模型只載入一次，延遲載入 03_predict）"""
+        plate_path = self.plate_model_input.text()
+        char_path = self.char_model_input.text()
         if self._recognizer is None:
             predict_module = importlib.import_module("03_predict")
             self._recognizer = predict_module.LicensePlateRecognizer(
-                plate_model_path=str(PLATE_MODEL_PATH),
-                char_model_path=str(CHAR_MODEL_PATH),
+                plate_model_path=plate_path,
+                char_model_path=char_path,
                 conf=self.conf_spin.value(),
             )
         else:
@@ -822,9 +1201,13 @@ class PredictTab(QWidget):
         if not self._image_path:
             return
 
-        if not PLATE_MODEL_PATH.exists() or not CHAR_MODEL_PATH.exists():
-            QMessageBox.warning(self, "錯誤",
-                                "找不到訓練好的模型，請先到「模型訓練」頁面完成訓練")
+        plate_path = self.plate_model_input.text()
+        char_path = self.char_model_input.text()
+        if not plate_path or not Path(plate_path).exists():
+            QMessageBox.warning(self, "錯誤", "請選擇有效的車牌偵測模型")
+            return
+        if not char_path or not Path(char_path).exists():
+            QMessageBox.warning(self, "錯誤", "請選擇有效的字元辨識模型")
             return
 
         self.predict_btn.setEnabled(False)
@@ -864,6 +1247,107 @@ class PredictTab(QWidget):
         self.predict_btn.setText("開始辨識")
         self.result_text.clear()
         self.result_text.append(f"錯誤: {error_msg}")
+
+    # ---- 批次辨識 ----
+
+    def select_batch_images(self):
+        last_dir = settings.get("last_image_dir", "")
+        folder = QFileDialog.getExistingDirectory(self, "選擇圖片資料夾", last_dir)
+        if not folder:
+            return
+        settings.set("last_image_dir", folder)
+        exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        paths = [
+            str(p) for p in sorted(Path(folder).iterdir())
+            if p.suffix.lower() in exts
+        ]
+        if not paths:
+            QMessageBox.information(self, "提示", "該資料夾內沒有圖片檔案")
+            return
+        self._start_batch_predict(paths)
+
+    def _start_batch_predict(self, paths):
+        plate_path = self.plate_model_input.text()
+        char_path = self.char_model_input.text()
+        if not plate_path or not Path(plate_path).exists():
+            QMessageBox.warning(self, "錯誤", "請選擇有效的車牌偵測模型")
+            return
+        if not char_path or not Path(char_path).exists():
+            QMessageBox.warning(self, "錯誤", "請選擇有效的字元辨識模型")
+            return
+
+        self.batch_table.setRowCount(0)
+        self.batch_progress.setValue(0)
+        self.batch_progress.setVisible(True)
+
+        self.batch_select_btn.setEnabled(False)
+        self.batch_select_btn.setText("辨識中...")
+
+        recognizer = self._get_recognizer()
+        self._batch_worker = BatchPredictWorker(recognizer, paths)
+        self._batch_worker.item_signal.connect(self._on_batch_item)
+        self._batch_worker.progress_signal.connect(self._on_batch_progress)
+        self._batch_worker.finished_signal.connect(self._on_batch_finished)
+        self._batch_worker.start()
+
+    def _on_batch_progress(self, current, total):
+        self.batch_progress.setMaximum(total)
+        self.batch_progress.setValue(current)
+
+    def _on_batch_item(self, filename, image, results):
+        if not results:
+            row = self.batch_table.rowCount()
+            self.batch_table.insertRow(row)
+            self.batch_table.setRowHeight(row, 60)
+            seq_item = QTableWidgetItem(str(row + 1))
+            seq_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.batch_table.setItem(row, 0, seq_item)
+            self.batch_table.setItem(row, 1, QTableWidgetItem(filename))
+            self.batch_table.setItem(row, 2, QTableWidgetItem(""))
+            self.batch_table.setItem(row, 3, QTableWidgetItem("(未偵測到車牌)"))
+            self.batch_table.setItem(row, 4, QTableWidgetItem("—"))
+            return
+
+        for r in results:
+            row = self.batch_table.rowCount()
+            self.batch_table.insertRow(row)
+            self.batch_table.setRowHeight(row, 60)
+
+            seq_item = QTableWidgetItem(str(row + 1))
+            seq_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.batch_table.setItem(row, 0, seq_item)
+            self.batch_table.setItem(row, 1, QTableWidgetItem(filename))
+
+            # 裁切 bbox 區域作為縮圖
+            bbox = r.get("bbox")
+            if bbox and image is not None:
+                x1, y1, x2, y2 = [int(v) for v in bbox]
+                h, w = image.shape[:2]
+                pad_w = int((x2 - x1) * 0.05)
+                pad_h = int((y2 - y1) * 0.05)
+                x1 = max(0, x1 - pad_w)
+                y1 = max(0, y1 - pad_h)
+                x2 = min(w, x2 + pad_w)
+                y2 = min(h, y2 + pad_h)
+                crop = image[y1:y2, x1:x2]
+                pixmap = cv_to_pixmap(crop, 120, 50)
+                label = QLabel()
+                label.setPixmap(pixmap)
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.batch_table.setCellWidget(row, 2, label)
+            else:
+                self.batch_table.setItem(row, 2, QTableWidgetItem(""))
+
+            plate = r["plate_number"] if r["plate_number"] else "(無法辨識)"
+            self.batch_table.setItem(row, 3, QTableWidgetItem(plate))
+
+            conf = r["confidence"]
+            self.batch_table.setItem(row, 4, QTableWidgetItem(f"{conf:.1%}"))
+
+    def _on_batch_finished(self, total):
+        self.batch_progress.setVisible(False)
+        self.batch_select_btn.setEnabled(True)
+        self.batch_select_btn.setText("選擇資料夾")
 
 
 # ============================================================
@@ -920,7 +1404,7 @@ def main():
     app.setStyle("Fusion")
 
     window = MainWindow()
-    window.show()
+    window.showMaximized()
     sys.exit(app.exec())
 
 

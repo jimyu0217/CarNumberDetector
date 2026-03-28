@@ -53,7 +53,7 @@ def download_dataset(api_key, workspace, project_name, version, save_dir, export
         location=str(save_dir)
     )
 
-    print(f"\n✅ 資料集已下載到: {save_dir}")
+    print(f"\n[完成] 資料集已下載到: {save_dir}")
     print(f"   data.yaml 路徑: {save_dir / 'data.yaml'}")
 
     return dataset
@@ -104,14 +104,14 @@ def main():
                 export_format="yolov8",
             )
         except Exception as e:
-            print(f"\n⚠️  下載{ds['name']}資料集失敗: {e}")
+            print(f"\n[錯誤] 下載{ds['name']}資料集失敗: {e}")
             print("   請確認 API Key 是否正確，或到網頁手動下載：")
             print(f"   https://universe.roboflow.com/{ds['workspace']}/"
                   f"{ds['project']}/dataset/{ds['version']}")
 
     # ===== 完成 =====
     print("\n" + "=" * 60)
-    print("  🎉 資料集下載完成！")
+    print("  資料集下載完成！")
     print("=" * 60)
     print()
     print("下一步：執行 python 02_train.py 開始訓練模型")
